@@ -64,6 +64,15 @@ static void init(void) {
 static const uint32_t xxtea_seeding_key[4] = {UINT32_C(0xd0a8f58a), UINT32_C(0x33359424), UINT32_C(0x09baa55b),
     UINT32_C(0x80e1bdb0)};
 
+/**
+ * @brief Set the global master seed used by subsequent initialize_stream() calls
+ * @param seed The 64-bit master seed value
+ */
+void set_master_seed(uint64_t seed)
+{
+	master_seed = seed;
+}
+
 void initialize_stream(unsigned stream, struct rng_t *ctx)
 {
 	ctx->state[0] = stream;
@@ -74,8 +83,19 @@ void initialize_stream(unsigned stream, struct rng_t *ctx)
 }
 
 /**
- * @brief Return a random-bak 64-bit value
- * @return The random-bak number
+ * @brief Rewind the PRNG state by a given number of uniform steps
+ * @param ctx The RNG context to rewind
+ * @param steps Number of single-step transitions to invert
+ */
+void RandomRewind(struct rng_t *ctx, uint64_t steps)
+{
+	for(uint64_t i = 0; i < steps; i++)
+		random_u64_rev(ctx->state);
+}
+
+/**
+ * @brief Return a random 64-bit value
+ * @return The random number
  */
 uint64_t RandomU64(struct rng_t *ctx)
 {
@@ -83,8 +103,8 @@ uint64_t RandomU64(struct rng_t *ctx)
 }
 
 /**
- * @brief Return a random-bak value in [0,1] according to a uniform distribution
- * @return The random-bak number
+ * @brief Return a random value in [0,1] according to a uniform distribution
+ * @return The random number
  */
 double Random(struct rng_t *ctx)
 {
@@ -105,20 +125,16 @@ double Random(struct rng_t *ctx)
 }
 
 /**
- * @brief Return a pair of independent random-bak numbers according to a Standard Normal Distribution
- * @return A pair of random-bak numbers
+ * @brief Return a random number according to a Standard Normal Distribution (Box-Muller transform)
+ * Consumes exactly 2 uniform draws so it can be reversed statelessly with NormalReverse().
+ * @return A standard normally distributed random number
  */
 double Normal(struct rng_t *ctx)
 {
-	double v1, v2, rsq;
-	do {
-		v1 = 2.0 * Random(ctx) - 1.0;
-		v2 = 2.0 * Random(ctx) - 1.0;
-		rsq = v1 * v1 + v2 * v2;
-	} while(rsq >= 1.0 || rsq == 0);
-
-	double fac = sqrt(-2.0 * log(rsq) / rsq);
-	return v1 * fac; // also v2 * fac is normally distributed and independent
+	const double two_pi = 6.28318530717958647692;
+	double u1 = 1.0 - Random(ctx);
+	double u2 = Random(ctx);
+	return sqrt(-2.0 * log(u1)) * cos(two_pi * u2);
 }
 
 int RandomRange(struct rng_t *ctx, int min, int max)
@@ -132,46 +148,75 @@ int RandomRangeNonUniform(struct rng_t *ctx, int x, int min, int max)
 }
 
 /**
- * @brief Return a number in according to a Gamma Distribution of Integer Order ia
+ * @brief Return a number according to a Gamma Distribution of Integer Order ia, counting uniform draws
  * Corresponds to the waiting time to the ia-th event in a Poisson process of unit mean.
  *
  * @author D. E. Knuth
+ * @param ctx The RNG context
  * @param ia Integer Order of the Gamma Distribution
- * @return A random-bak number
+ * @param steps Optional output parameter receiving the exact number of uniform draws consumed
+ * @return A random number drawn from the Gamma distribution
  */
-double Gamma(struct rng_t *ctx, unsigned ia)
+double GammaCount(struct rng_t *ctx, unsigned ia, uint64_t *steps)
 {
+	uint64_t n = 0;
+
 	if(ia < 6) {
 		// Use direct method, adding waiting times
 		double x = 1.0;
+		n = ia;
 		while(ia--)
 			x *= 1 - Random(ctx);
+		if(steps != NULL)
+			*steps = n;
 		return -log(x);
 	}
 
 	double x, y, s;
 	double am = ia - 1;
 	// Use rejection method
-	do {
+	for(;;) {
 		double v1, v2;
 		do {
 			v1 = Random(ctx);
 			v2 = 2.0 * Random(ctx) - 1.0;
+			n += 2;
 		} while(v1 * v1 + v2 * v2 > 1.0);
 
 		y = v2 / v1;
 		s = sqrt(2.0 * am + 1.0) * y;
 		x = s + am;
-	} while(x < 0.0 || Random(ctx) > (1.0 + y * y) * exp(am * log(x / am) - s));
+		if(x < 0.0)
+			continue;
 
+		n++;
+		if(Random(ctx) <= (1.0 + y * y) * exp(am * log(x / am) - s))
+			break;
+	}
+
+	if(steps != NULL)
+		*steps = n;
 	return x;
 }
 
 /**
- * @brief Return a random-bak number according to an Exponential distribution with unit mean
+ * @brief Return a number in according to a Gamma Distribution of Integer Order ia
+ * Corresponds to the waiting time to the ia-th event in a Poisson process of unit mean.
+ *
+ * @author D. E. Knuth
+ * @param ia Integer Order of the Gamma Distribution
+ * @return A random number
+ */
+double Gamma(struct rng_t *ctx, unsigned ia)
+{
+	return GammaCount(ctx, ia, NULL);
+}
+
+/**
+ * @brief Return a random number according to an Exponential distribution with unit mean
  * Corresponds to the waiting time to the next event in a Poisson process of unit mean.
  *
- * @return A random-bak number
+ * @return A random number
  */
 double Poisson(struct rng_t *ctx)
 {
@@ -179,21 +224,49 @@ double Poisson(struct rng_t *ctx)
 }
 
 /**
- * @brief Return a random-bak sample from a Zipf distribution
+ * @brief Return a sample from a Zipf distribution, counting uniform draws
+ * Based on the rejection method by Luc Devroye for sampling:
+ * "Non-Uniform Random Variate Generation, page 550, Springer-Verlag, 1986
+ *
+ * @param ctx The RNG context
+ * @param skew The skew of the distribution
+ * @param limit The largest sample to retrieve
+ * @param steps Optional output parameter receiving the exact number of uniform draws consumed
+ * @return A random number drawn from the Zipf distribution
+ */
+unsigned ZipfCount(struct rng_t *ctx, double skew, unsigned limit, uint64_t *steps)
+{
+	double b = pow(2., skew - 1.);
+	double x, t;
+	uint64_t n = 0;
+
+	for(;;) {
+		x = floor(pow(Random(ctx), -1. / skew - 1.));
+		n++;
+		t = pow(1. + 1. / x, skew - 1.);
+		if(x > limit)
+			continue;
+
+		n++;
+		if(Random(ctx) * x * (t - 1.) * b <= t * (b - 1.))
+			break;
+	}
+
+	if(steps != NULL)
+		*steps = n;
+	return (unsigned)x;
+}
+
+/**
+ * @brief Return a random sample from a Zipf distribution
  * Based on the rejection method by Luc Devroye for sampling:
  * "Non-Uniform Random Variate Generation, page 550, Springer-Verlag, 1986
  *
  * @param skew The skew of the distribution
  * @param limit The largest sample to retrieve
- * @return A random-bak number
+ * @return A random number
  */
 unsigned Zipf(struct rng_t *ctx, double skew, unsigned limit)
 {
-	double b = pow(2., skew - 1.);
-	double x, t;
-	do {
-		x = floor(pow(Random(ctx), -1. / skew - 1.));
-		t = pow(1. + 1. / x, skew - 1.);
-	} while(x > limit || Random(ctx) * x * (t - 1.) * b > t * (b - 1.));
-	return (unsigned)x;
+	return ZipfCount(ctx, skew, limit, NULL);
 }
