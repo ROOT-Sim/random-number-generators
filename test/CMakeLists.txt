@@ -16,4 +16,6 @@ test_program(numerical numerical.c)
 test_program_link_libraries(numerical rsrng)
 test_program(xxtea xxtea.c)
 test_program_link_libraries(xxtea rsrng)
+test_program(reversible reversible.c)
+test_program_link_libraries(reversible rsrng)
 
