@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 #define rotl(x, k) (((x) << (k)) | ((x) >> (64 - (k))))
+#define rotr(x, k) (((x) >> (k)) | ((x) << (64 - (k))))
 
 #define random_u64(rng_s)                                                                                              \
 	__extension__({                                                                                                \
@@ -30,3 +31,19 @@
                                                                                                                        \
 		__res;                                                                                                 \
 	})
+
+#define random_u64_rev(rng_s)                                                                                          \
+	do {                                                                                                           \
+		const uint64_t __a3 = rotr((rng_s)[3], 45);                                                            \
+		const uint64_t __s0 = (rng_s)[0] ^ __a3;                                                               \
+		uint64_t __s1 = (rng_s)[1] ^ (rng_s)[2];                                                               \
+		__s1 ^= __s1 << 17;                                                                                    \
+		__s1 ^= __s1 << 34;                                                                                    \
+		const uint64_t __s3 = __a3 ^ __s1;                                                                     \
+		const uint64_t __s2 = (rng_s)[1] ^ __s1 ^ __s0;                                                        \
+                                                                                                                       \
+		(rng_s)[0] = __s0;                                                                                     \
+		(rng_s)[1] = __s1;                                                                                     \
+		(rng_s)[2] = __s2;                                                                                     \
+		(rng_s)[3] = __s3;                                                                                     \
+	} while(0)
